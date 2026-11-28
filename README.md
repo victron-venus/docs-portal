@@ -70,6 +70,14 @@ configuration at that build-docs directory.
   English only when the source itself provides that fallback; the portal does
   not implement a translation selector.
 
+## Page views
+
+The deployed portal loads a cookieless Cloudflare Web Analytics beacon
+(`docs/javascripts/cloudflare-analytics.js`, configured in `mkdocs.yml` under
+`extra_javascript`). It records aggregate page views only: no cookies, no
+cross-site identifier, no consent banner required. It is the only remote script
+the portal loads.
+
 ## Updating the project list
 
 Regenerate `catalog.json` from the landing page, then copy it here:
