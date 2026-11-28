@@ -11,9 +11,12 @@
 
 ## Rules
 
-1. **Every `docs/` directory has a `docs/README.md` index.** Group by what the
-   reader wants to do; link every user-facing page. A document nobody links is a
-   document nobody finds.
+1. **Every `docs/` directory has an index page: `index.md` or `README.md`.**
+   Group by what the reader wants to do; link every user-facing page. A
+   document nobody links is a document nobody finds. Do not put both in one
+   directory: MkDocs renders each as `index.html`, silently drops the `README`
+   and fails a strict build. If a repository needs both, the portal publishes
+   the `README` as `overview.md`.
 2. **No vendored copies of shared boilerplate.** If a repository must carry one,
    its first line names the canonical source.
 3. **Diagrams are mermaid by default.** This portal renders mermaid, so a

@@ -51,6 +51,56 @@ class Links(unittest.TestCase):
                 sync.slug(name)
 
 
+class Pages(unittest.TestCase):
+    def test_nested_readme_beside_index_gets_its_own_page(self):
+        sources = {'README.md': '', 'docs/index.md': '', 'docs/README.md': ''}
+        self.assertEqual(sync.page_target('docs/README.md', sources), 'docs/overview.md')
+        self.assertEqual(sync.page_target('docs/index.md', sources), 'docs/index.md')
+        # Top-level README.md becomes index.md itself and is handled separately.
+        self.assertEqual(sync.page_target('README.md', sources), 'README.md')
+
+    def test_readme_without_sibling_index_keeps_its_name(self):
+        self.assertEqual(sync.page_target('docs/deep/README.md', {'docs/deep/README.md': ''}),
+                         'docs/deep/README.md')
+
+    def test_occupied_candidates_do_not_collide(self):
+        sources = {'docs/index.md': '', 'docs/README.md': '', 'docs/overview.md': ''}
+        self.assertEqual(sync.page_target('docs/README.md', sources), 'docs/readme.md')
+
+    def test_no_free_name_is_an_error_not_a_silent_overwrite(self):
+        sources = {'docs/index.md': '', 'docs/README.md': '',
+                   'docs/overview.md': '', 'docs/readme.md': ''}
+        with self.assertRaises(ValueError):
+            sync.page_target('docs/README.md', sources)
+
+    def test_built_entry_publishes_readme_below_index(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            repo = root / 'repo'
+            repo.mkdir()
+            def git(*args):
+                return subprocess.run(['git', '-C', str(repo), *args],
+                                      check=True, capture_output=True).stdout
+            git('init', '-q')
+            git('remote', 'add', 'origin', 'https://github.com/o/r.git')
+            (repo / 'docs').mkdir()
+            (repo / 'README.md').write_text('Root page')
+            (repo / 'docs/index.md').write_text('Index page')
+            (repo / 'docs/README.md').write_text('README page [index](index.md)')
+            git('add', '.')
+            git('-c', 'user.name=Fixture', '-c', 'user.email=f@example.invalid',
+                '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Fixture')
+            output = root / 'out'
+            built = sync.build_entry({'repo': 'o/r', 'name': 'R', 'summary': 'Public'},
+                                     repo, output)
+            pages = output / 'r' / 'docs'
+            self.assertEqual(sorted(p.name for p in pages.iterdir()),
+                             ['index.md', 'overview.md'])
+            self.assertIn('README page', (pages / 'overview.md').read_text())
+            self.assertIn('Index page', (pages / 'index.md').read_text())
+            self.assertEqual(built['pages'], 3)
+
+
 class Environment(unittest.TestCase):
     def test_git_metadata_and_askpass_do_not_escape_caller(self):
         injection = {name: 'not-for-child' for name in [
