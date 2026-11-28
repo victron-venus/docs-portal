@@ -26,6 +26,12 @@ organization.
 
     [:octicons-arrow-right-24: Reference](reference/index.md)
 
+- **Contribute**
+
+    Where a new page belongs and how each `docs/` directory is indexed.
+
+    [:octicons-arrow-right-24: Contributing](contributing.md)
+
 </div>
 
 ## What this portal is

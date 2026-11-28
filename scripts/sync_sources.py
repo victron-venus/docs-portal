@@ -151,6 +151,25 @@ def committed_pages(checkout: Path, repo: str) -> tuple[str, dict[str, str]]:
     return revision, pages
 
 
+def page_target(path: str, sources: dict[str, str]) -> str:
+    """Return the output path for a source page, avoiding MkDocs' index clash.
+
+    MkDocs renders both `index.md` and `README.md` as `index.html` and silently
+    drops the README when a directory holds both. The portal publishes the
+    project's own `index.md` as the directory entry point, so a sibling
+    `README.md` moves to `overview.md` instead of losing its content.
+    """
+    directory, filename = posixpath.split(path)
+    if filename != 'README.md' or not directory:
+        return path
+    if f'{directory}/index.md' not in sources:
+        return path
+    for candidate in ('overview.md', 'readme.md'):
+        if f'{directory}/{candidate}' not in sources:
+            return f'{directory}/{candidate}'
+    raise ValueError(f'no free page name for {path}')
+
+
 def build_entry(entry: dict, checkout: Path, out: Path) -> dict:
     repo = str(entry['repo'])
     name = slug(repo)
@@ -166,7 +185,7 @@ def build_entry(entry: dict, checkout: Path, out: Path) -> dict:
     for path, text in sources.items():
         if path == 'README.md':
             continue
-        target = project_dir / path
+        target = project_dir / page_target(path, sources)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(rewrite_links(text, repo, path, revision), encoding='utf-8')
         pages += 1
