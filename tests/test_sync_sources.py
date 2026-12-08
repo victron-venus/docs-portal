@@ -51,6 +51,26 @@ class Links(unittest.TestCase):
                 sync.slug(name)
 
 
+class ConfinedPaths(unittest.TestCase):
+    def test_checkout_file_is_resolved(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'catalog.json').write_text('{}')
+            self.assertEqual(sync.confined_path('catalog.json', root),
+                             (root / 'catalog.json').resolve())
+
+    def test_escape_parent_absolute_and_symlink_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / 'checkout'
+            root.mkdir()
+            outside = Path(temp) / 'secret.json'
+            outside.write_text('{}')
+            (root / 'link.json').symlink_to(outside)
+            for value in ['../secret.json', str(outside), 'link.json', 'x/../catalog.json']:
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    sync.confined_path(value, root)
+
+
 class Pages(unittest.TestCase):
     def test_nested_readme_beside_index_gets_its_own_page(self):
         sources = {'README.md': '', 'docs/index.md': '', 'docs/README.md': ''}
