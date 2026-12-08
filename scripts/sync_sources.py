@@ -61,6 +61,23 @@ def slug(repo: str) -> str:
     return 'org-' + name.lstrip('.') if name.startswith('.') else name
 
 
+def confined_path(value: str, root: Path) -> Path:
+    """Resolve an operator-supplied path, keeping it inside `root`.
+
+    The portal's inputs are files copied into this repository, so a resolved
+    path that leaves the checkout (through `..` or a symlink) is rejected
+    instead of being read.
+    """
+    candidate = Path(value)
+    if '..' in candidate.parts:
+        raise ValueError(f'path must not contain "..": {value}')
+    base = root.resolve()
+    resolved = (base / candidate).resolve()
+    if not resolved.is_relative_to(base):
+        raise ValueError(f'path escapes {root}: {value}')
+    return resolved
+
+
 def _resolve_target(source_repo: str, source_path: str, revision: str,
                     target: str, image: bool = False) -> str:
     """Resolve one link target relative to its source page."""
@@ -345,13 +362,17 @@ def main() -> int:
     parser.add_argument('--output-dir', help='generated output directory (default: docs/projects)')
     args = parser.parse_args()
 
-    catalog_path = Path(args.catalog)
+    root = Path(__file__).resolve().parents[1]
+    try:
+        catalog_path = confined_path(args.catalog, root)
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 2
     if not catalog_path.is_file():
-        print(f'catalog not found: {catalog_path}', file=sys.stderr)
+        print(f'catalog not found: {args.catalog}', file=sys.stderr)
         return 2
     catalog = json.loads(catalog_path.read_text(encoding='utf-8'))
 
-    root = Path(__file__).resolve().parents[1]
     out = Path(args.output_dir).absolute() if args.output_dir else root / 'docs' / 'projects'
     out.parent.mkdir(parents=True, exist_ok=True)
     checkouts = root / args.checkout_dir
