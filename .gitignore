@@ -6,3 +6,5 @@ site/
 __pycache__/
 *.py[cod]
 .cache/
+
+AGENTS.md
