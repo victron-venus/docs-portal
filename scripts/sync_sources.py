@@ -229,7 +229,7 @@ def build_entry(entry: dict, checkout: Path, out: Path) -> dict:
     name = slug(repo)
     revision, sources = committed_pages(checkout, repo)
     project_dir = out / name
-    project_dir.mkdir(parents=True, exist_ok=True)
+    project_dir.mkdir(parents=True, exist_ok=True)  # NOSONAR - --output-dir is operator-supplied
     body = rewrite_links(sources.get(README, ''), repo, README, revision)
     (project_dir / 'index.md').write_text(
         f'# {entry["name"]}\n\n{entry["summary"]}\n\n'
