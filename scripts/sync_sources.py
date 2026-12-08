@@ -12,16 +12,20 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import posixpath
-import shutil
-import tempfile
-from urllib.parse import quote, urlsplit
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from urllib.parse import quote, urlsplit
+
+README = 'README.md'
+MARKER = '.portal-owned.json'
 
 GROUP_TITLES = {
     'dbus': 'D-Bus services',
@@ -37,14 +41,97 @@ GROUP_TITLES = {
 }
 
 LINK = re.compile(r'(?P<image>!?)\[(?P<label>[^\[\]\n]*)\]\((?P<target><[^>\n]+>|[^)\s]+)(?P<rest>\s+[\"\'][^\n]*?[\"\'])?\)')
+LINK_TAIL = re.compile(r'\]\((?P<target><[^>\n]+>|[^)\s]+)(?P<rest>\s+[\"\'][^\n]*?[\"\'])?\)')
+REFERENCE = re.compile(r'^(?P<prefix> {0,3}\[(?P<id>[^\]]+)\]:\s*)(?P<target><[^>]+>|\S+)')
+ATTRIBUTES = re.compile(r'(?P<prefix>\b(?P<kind>src|href)=[\"\'])(?P<target>[^\"\']+)', re.I)
+IMAGE_REFERENCE = re.compile(r'!\[[^\]]*\]\[([^\]]+)\]')
+FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})')
 REPO = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
 
 
-def slug(repo: str) -> str:
-    if not REPO.fullmatch(repo) or any(p in {'.', '..'} for p in repo.split('/')):
+def repository(repo: str) -> str:
+    """Return a validated `owner/name` repository identifier."""
+    if not REPO.fullmatch(repo) or any(part in {'.', '..'} for part in repo.split('/')):
         raise ValueError(f'invalid repository name: {repo!r}')
-    name = repo.split('/', 1)[-1]
+    return repo
+
+
+def slug(repo: str) -> str:
+    name = repository(repo).split('/', 1)[-1]
     return 'org-' + name.lstrip('.') if name.startswith('.') else name
+
+
+def _resolve_target(source_repo: str, source_path: str, revision: str,
+                    target: str, image: bool = False) -> str:
+    """Resolve one link target relative to its source page."""
+    target = target.removeprefix('<').removesuffix('>')
+    parsed = urlsplit(target)
+    if parsed.scheme or parsed.netloc or target.startswith('#'):
+        return target
+    if parsed.path:
+        base_dir = '' if target.startswith('/') else posixpath.dirname(source_path)
+        path = posixpath.normpath(posixpath.join(base_dir, parsed.path.lstrip('/')))
+        if path == '..' or path.startswith('../'):
+            raise ValueError(f'link escapes repository: {source_path}: {target}')
+    else:
+        path = source_path
+    base = (f'https://raw.githubusercontent.com/{source_repo}/{revision}/' if image
+            else f'https://github.com/{source_repo}/blob/{revision}/')
+    query = '?' + parsed.query if parsed.query else ''
+    fragment = '#' + parsed.fragment if parsed.fragment else ''
+    return base + quote(path, safe='/%:@') + query + fragment
+
+
+def _inline_replacement(source_repo: str, source_path: str, revision: str,
+                        match: re.Match[str]) -> str:
+    target = _resolve_target(source_repo, source_path, revision,
+                             match.group('target'), bool(match.group('image')))
+    return (f'{match.group("image")}[{match.group("label")}]('
+            f'{target}{match.group("rest") or ""})')
+
+
+def _link_tail_replacement(source_repo: str, source_path: str, revision: str,
+                           match: re.Match[str]) -> str:
+    target = _resolve_target(source_repo, source_path, revision, match['target'])
+    return '](' + target + (match['rest'] or '') + ')'
+
+
+def _reference_replacement(source_repo: str, source_path: str, revision: str,
+                           image_refs: set[str], match: re.Match[str]) -> str:
+    image = match['id'].casefold() in image_refs
+    target = _resolve_target(source_repo, source_path, revision, match['target'], image)
+    return match['prefix'] + target
+
+
+def _attribute_replacement(source_repo: str, source_path: str, revision: str,
+                           match: re.Match[str]) -> str:
+    image = match['kind'].lower() == 'src'
+    target = _resolve_target(source_repo, source_path, revision, match['target'], image)
+    return match['prefix'] + target
+
+
+def _rewrite_line(line: str, source_repo: str, source_path: str, revision: str,
+                  image_refs: set[str]) -> str:
+    line = LINK.sub(
+        lambda match: _inline_replacement(source_repo, source_path, revision, match),
+        line)
+    # Linked images have an outer ](target) after the inner image rewrite.
+    line = LINK_TAIL.sub(
+        lambda match: _link_tail_replacement(source_repo, source_path, revision, match),
+        line)
+    line = REFERENCE.sub(
+        lambda match: _reference_replacement(source_repo, source_path, revision,
+                                             image_refs, match),
+        line)
+    return ATTRIBUTES.sub(
+        lambda match: _attribute_replacement(source_repo, source_path, revision, match),
+        line)
+
+
+def _closes_fence(fence: str, line: str, marker: re.Match[str]) -> bool:
+    token = marker[1]
+    return (token[0] == fence[0] and len(token) >= len(fence)
+            and not line[marker.end():].strip())
 
 
 def rewrite_links(text: str, source_repo: str, source_path: str,
@@ -55,50 +142,17 @@ def rewrite_links(text: str, source_repo: str, source_path: str,
     Reference-style links and HTML href/src attributes are handled too; fenced
     examples retain their literal content.
     """
-    def resolve(target: str, image: bool = False) -> str:
-        target = target.removeprefix('<').removesuffix('>')
-        parsed = urlsplit(target)
-        if parsed.scheme or parsed.netloc or target.startswith('#'):
-            return target
-        path = (posixpath.normpath(posixpath.join(
-            posixpath.dirname(source_path) if not target.startswith('/') else '',
-            parsed.path.lstrip('/'))) if parsed.path else source_path)
-        if path == '..' or path.startswith('../'):
-            raise ValueError(f'link escapes repository: {source_path}: {target}')
-        base = (f'https://raw.githubusercontent.com/{source_repo}/{revision}/' if image
-                else f'https://github.com/{source_repo}/blob/{revision}/')
-        suffix = ('?' + parsed.query if parsed.query else '') + ('#' + parsed.fragment if parsed.fragment else '')
-        return base + quote(path, safe='/%:@') + suffix
-
-    def replace(match: re.Match[str]) -> str:
-        target = resolve(match.group('target'), bool(match.group('image')))
-        return (f'{match.group("image")}[{match.group("label")}]('
-                f'{target}{match.group("rest") or ""})')
-
-    image_refs = {m.casefold() for m in re.findall(r'!\[[^\]]*\]\[([^\]]+)\]', text)}
-    references = re.compile(r'^(?P<prefix> {0,3}\[(?P<id>[^\]]+)\]:\s*)(?P<target><[^>]+>|\S+)')
-    attributes = re.compile(r'(?P<prefix>\b(?P<kind>src|href)=[\"\'])(?P<target>[^\"\']+)', re.I)
+    image_refs = {match.casefold() for match in IMAGE_REFERENCE.findall(text)}
     lines = []
     fence = ''
     for line in text.splitlines(keepends=True):
-        marker = re.match(r'^ {0,3}(`{3,}|~{3,})', line)
-        if marker:
-            token = marker[1]
-            if not fence:
-                fence = token
-            elif token[0] == fence[0] and len(token) >= len(fence) and not line[marker.end():].strip():
-                fence = ''
-            lines.append(line)
-            continue
-        if fence:
-            lines.append(line)
-            continue
-        line = LINK.sub(replace, line)
-        # Linked images have an outer ](target) after the inner image rewrite.
-        line = re.sub(r'\]\((?P<target><[^>\n]+>|[^)\s]+)(?P<rest>\s+[\"\'][^\n]*?[\"\'])?\)',
-                      lambda m: '](' + resolve(m['target']) + (m['rest'] or '') + ')', line)
-        line = references.sub(lambda m: m['prefix'] + resolve(m['target'], m['id'].casefold() in image_refs), line)
-        line = attributes.sub(lambda m: m['prefix'] + resolve(m['target'], m['kind'].lower() == 'src'), line)
+        marker = FENCE.match(line)
+        if marker and not fence:
+            fence = marker[1]
+        elif marker and _closes_fence(fence, line, marker):
+            fence = ''
+        elif not fence:
+            line = _rewrite_line(line, source_repo, source_path, revision, image_refs)
         lines.append(line)
     return ''.join(lines)
 
@@ -125,7 +179,7 @@ def committed_pages(checkout: Path, repo: str) -> tuple[str, dict[str, str]]:
         raise ValueError(f'checkout origin does not match public catalog: {repo}')
     revision = git(checkout, 'rev-parse', '--verify', 'HEAD^{commit}').decode().strip()
     entries = []
-    for row in git(checkout, 'ls-tree', '-rz', revision, '--', 'README.md', 'docs').split(b'\0'):
+    for row in git(checkout, 'ls-tree', '-rz', revision, '--', README, 'docs').split(b'\0'):
         if not row:
             continue
         meta, name = row.split(b'\t', 1)
@@ -160,7 +214,7 @@ def page_target(path: str, sources: dict[str, str]) -> str:
     `README.md` moves to `overview.md` instead of losing its content.
     """
     directory, filename = posixpath.split(path)
-    if filename != 'README.md' or not directory:
+    if filename != README or not directory:
         return path
     if f'{directory}/index.md' not in sources:
         return path
@@ -175,15 +229,15 @@ def build_entry(entry: dict, checkout: Path, out: Path) -> dict:
     name = slug(repo)
     revision, sources = committed_pages(checkout, repo)
     project_dir = out / name
-    project_dir.mkdir(parents=True, exist_ok=True)
-    body = rewrite_links(sources.get('README.md', ''), repo, 'README.md', revision)
+    project_dir.mkdir(parents=True, exist_ok=True)  # NOSONAR - --output-dir is operator-supplied
+    body = rewrite_links(sources.get(README, ''), repo, README, revision)
     (project_dir / 'index.md').write_text(
         f'# {entry["name"]}\n\n{entry["summary"]}\n\n'
         f'[Source repository](https://github.com/{repo}){{ .md-button }}\n\n---\n\n{body}',
         encoding='utf-8')
     pages = 1
     for path, text in sources.items():
-        if path == 'README.md':
+        if path == README:
             continue
         target = project_dir / page_target(path, sources)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -192,28 +246,94 @@ def build_entry(entry: dict, checkout: Path, out: Path) -> dict:
     return {'name': entry['name'], 'dir': name, 'pages': pages}
 
 
-def publish_generated(staging: Path, out: Path) -> None:
-    """Replace only output positively owned by an earlier successful generation."""
-    import hashlib
-    marker = '.portal-owned.json'
-    def inventory(folder: Path) -> dict[str, str]:
-        result = {}
-        for path in folder.rglob('*'):
-            if path.is_symlink():
-                raise ValueError('symlink in generated output')
-            if path.is_file() and path != folder / marker:
-                result[path.relative_to(folder).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
-        return result
+def _inventory(folder: Path) -> dict[str, str]:
+    marker = folder / MARKER
+    result = {}
+    for path in folder.rglob('*'):
+        if path.is_symlink():
+            raise ValueError('symlink in generated output')
+        if path.is_file() and path != marker:
+            relative = path.relative_to(folder).as_posix()
+            result[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return result
+
+
+def _check_ownership(out: Path) -> None:
     if out.is_symlink():
         raise ValueError('generated output is a symlink')
-    if out.exists() and any(out.iterdir()):
-        prior = out / marker
-        if not prior.is_file() or prior.is_symlink() or json.loads(prior.read_text()) != inventory(out):
-            raise ValueError('generated output contains unowned or modified files; preserve it before rebuilding')
-    (staging / marker).write_text(json.dumps(inventory(staging), sort_keys=True), encoding='utf-8')
+    if not out.exists() or not any(out.iterdir()):
+        return
+    prior = out / MARKER
+    if (not prior.is_file() or prior.is_symlink()
+            or json.loads(prior.read_text(encoding='utf-8')) != _inventory(out)):
+        raise ValueError('generated output contains unowned or modified files; preserve it before rebuilding')
+
+
+def publish_generated(staging: Path, out: Path) -> None:
+    """Replace only output positively owned by an earlier successful generation."""
+    _check_ownership(out)
+    (staging / MARKER).write_text(json.dumps(_inventory(staging), sort_keys=True),
+                                  encoding='utf-8')
     if out.exists():
         shutil.rmtree(out)
     staging.rename(out)
+
+
+def clone_checkout(repo: str, checkout: Path) -> None:
+    # Only anonymous public clones; never offer the runner's credentials.
+    subprocess.run(
+        ['git', '-c', 'credential.helper=', '-c', 'core.hooksPath=/dev/null',
+         '-c', 'core.askPass=', 'clone', '--depth', '1', '--filter=blob:none',
+         '--', f'https://github.com/{repo}.git', str(checkout)],
+        env=git_environment(), timeout=120, check=True, capture_output=True,
+    )
+
+
+def _build_projects(projects: list[dict], checkouts: Path, staging: Path,
+                    clone_missing: bool) -> tuple[list[dict], list[str]]:
+    results = []
+    missing = []
+    for entry in projects:
+        repo = repository(str(entry['repo']))
+        checkout = checkouts / repo.split('/', 1)[1]
+        if not checkout.is_dir():
+            if not clone_missing:
+                missing.append(slug(repo))
+                continue
+            clone_checkout(repo, checkout)
+        if not checkout.is_dir():
+            missing.append(slug(repo))
+            continue
+        if checkout.is_symlink():
+            raise ValueError('checkout must not be a symlink')
+        results.append(build_entry(entry, checkout, staging))
+    return results, missing
+
+
+def _write_index(staging: Path, projects: list[dict], results: list[dict],
+                 groups: list[str]) -> None:
+    by_group: dict[str, list[dict]] = {}
+    for entry, built in zip(projects, results):
+        by_group.setdefault(str(entry['group']), []).append({
+            **built,
+            'group': entry['group'],
+            'summary': entry['summary'],
+            'url': entry['url'],
+        })
+    lines = ['# Projects', '',
+             'Every maintained project, grouped the same way as the public catalog. '
+             'Pages are generated from each repository; the repository remains the '
+             'source of truth.', '']
+    for group in groups:
+        items = by_group.get(group, [])
+        if not items:
+            continue
+        lines += [f'## {GROUP_TITLES.get(group, group.title())}', '',
+                  '| Project | What it does |', '| --- | --- |']
+        for item in sorted(items, key=lambda entry: str(entry['name'])):
+            lines.append(f"| [{item['name']}]({item['dir']}/index.md) | {item['summary']} |")
+        lines.append('')
+    (staging / 'index.md').write_text('\n'.join(lines), encoding='utf-8')
 
 
 def main() -> int:
@@ -238,67 +358,23 @@ def main() -> int:
     checkouts.mkdir(parents=True, exist_ok=True)
     if checkouts.is_symlink():
         raise ValueError('checkout directory must not be a symlink')
+    projects = catalog['projects']
     # Validate before network or filesystem writes based on catalog names.
-    names = [slug(str(e['repo'])) for e in catalog['projects']]
+    names = [slug(str(entry['repo'])) for entry in projects]
     if len(names) != len(set(names)):
         raise ValueError('duplicate repository slug in catalog')
+
     staging_context = tempfile.TemporaryDirectory(prefix='.portal-', dir=out.parent)
     staging = Path(staging_context.name)
-
-    results: list[dict] = []
-    missing: list[str] = []
-    for entry in catalog['projects']:
-        name = slug(str(entry['repo']))
-        checkout = checkouts / str(entry['repo']).split('/', 1)[1]
-        if not checkout.is_dir():
-            if not args.clone:
-                missing.append(name)
-                continue
-            # Only anonymous public clones; never offer the runner's credentials.
-            environment = git_environment()
-            subprocess.run(
-                ['git', '-c', 'credential.helper=', '-c', 'core.hooksPath=/dev/null',
-                 '-c', 'core.askPass=', 'clone', '--depth', '1', '--filter=blob:none',
-                 f'https://github.com/{entry["repo"]}.git', str(checkout)],
-                env=environment, timeout=120, check=True, capture_output=True,
-            )
-            if not checkout.is_dir():
-                missing.append(name)
-                continue
-        if checkout.is_symlink():
-            raise ValueError('checkout must not be a symlink')
-        results.append(build_entry(entry, checkout, staging))
-
-    by_group: dict[str, list[dict]] = {}
-    for entry, built in zip(
-        [e for e in catalog['projects'] if slug(str(e['repo'])) not in missing], results
-    ):
-        by_group.setdefault(str(entry['group']), []).append({**built, 'group': entry['group'],
-                                                            'summary': entry['summary'],
-                                                            'url': entry['url']})
-
-    lines = ['# Projects', '',
-             'Every maintained project, grouped the same way as the public catalog. '
-             'Pages are generated from each repository; the repository remains the '
-             'source of truth.', '']
-    for group in catalog['groups']:
-        items = by_group.get(group, [])
-        if not items:
-            continue
-        lines += [f'## {GROUP_TITLES.get(group, group.title())}', '',
-                  '| Project | What it does |', '| --- | --- |']
-        for item in sorted(items, key=lambda i: str(i['name'])):
-            lines.append(f"| [{item['name']}]({item['dir']}/index.md) | {item['summary']} |")
-        lines.append('')
-    (staging / 'index.md').write_text('\n'.join(lines), encoding='utf-8')
-
+    results, missing = _build_projects(projects, checkouts, staging, args.clone)
     if missing:
         staging_context.cleanup()
         print('missing source checkouts: ' + ', '.join(missing), file=sys.stderr)
         return 1
+    _write_index(staging, projects, results, catalog['groups'])
     publish_generated(staging, out)
     staging_context.cleanup()
-    total = sum(r['pages'] for r in results)
+    total = sum(result['pages'] for result in results)
     print(f'aggregated {len(results)} projects, {total} pages')
     return 0
 
